@@ -157,6 +157,11 @@ export default defineConfig(({ command, isPreview }) => ({
     strictPort: true,
   },
   resolve: { tsconfigPaths: true },
+  // Phaser is browser-only. Keep it out of Nitro SSR/Rolldown.
+  // The game is already loaded via a client-side dynamic import.
+  ssr: {
+    external: ["phaser"],
+  },
   plugins: [
     pgliteBootstrapPlugin(),
     // Before tanstackStart so /auth/popup never falls through to the SPA.
