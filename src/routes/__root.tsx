@@ -1,6 +1,7 @@
 import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
 import { AuthProvider } from "@/lib/auth/provider";
 import { PreviewHostBridge } from "@/components/preview-host-bridge";
+import { AppErrorComponent, AppNotFoundComponent } from "@/lib/error-component";
 import appCss from "../styles.css?url";
 
 const APP_NAME = "TeraFaza";
@@ -37,6 +38,8 @@ export const Route = createRootRoute({
     ],
     scripts: [{ src: "https://telegram.org/js/telegram-web-app.js" }],
   }),
+  errorComponent: AppErrorComponent,
+  notFoundComponent: AppNotFoundComponent,
   component: () => (
     <html lang="pl" suppressHydrationWarning>
       <head>
@@ -52,3 +55,4 @@ export const Route = createRootRoute({
     </html>
   ),
 });
+

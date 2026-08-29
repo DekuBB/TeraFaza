@@ -1,6 +1,8 @@
 import { ITEMS, RECIPES } from "./items";
 import { sfx } from "./audio";
+import { haptic } from "./telegram";
 import { addItem, consumeItem, countItem, useGame } from "./store";
+import { useStats } from "./stats";
 
 export function tryCraft(index: number): boolean {
   const rec = RECIPES[index];
@@ -25,6 +27,8 @@ export function tryCraft(index: number): boolean {
   if (rec.out.id === "workbench") useGame.getState().patch({ hasWorkbench: true });
   if (rec.out.id === "furnace") useGame.getState().patch({ hasFurnace: true });
   sfx.craft();
+  haptic("craft");
+  useStats.getState().recordCraft(rec.out.count);
   s.toast("Stworzono: " + ITEMS[rec.out.id].name);
   return true;
 }

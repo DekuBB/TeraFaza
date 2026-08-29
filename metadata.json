@@ -1,0 +1,6 @@
+{
+  "name": "TeraFaza",
+  "description": "A 2D sandbox survival and crafting adventure game featuring world exploration, mining, building, combat, and crafting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

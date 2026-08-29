@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { emptySlot, startingBag, startingHotbar, type ItemId, type Slot } from "./items";
 import { randomSeed } from "./rng";
 
-export type Phase = "title" | "playing" | "paused" | "inventory" | "telegram" | "howto" | "dead" | "win";
+export type Phase = "title" | "playing" | "paused" | "inventory" | "settings" | "telegram" | "howto" | "dead" | "win";
 
 export interface TouchState {
   left: boolean;
@@ -10,6 +10,8 @@ export interface TouchState {
   jump: boolean;
   down: boolean;
   use: boolean;
+  analogX: number;
+  analogY: number;
 }
 
 export interface GameHud {
@@ -33,6 +35,7 @@ export interface GameHud {
   touch: TouchState;
   aimNx: number;
   aimNy: number;
+  lastSavedAt: string;
 }
 
 const defaultHud = (): GameHud => ({
@@ -53,19 +56,22 @@ const defaultHud = (): GameHud => ({
   bossHp: 0,
   bossMax: 220,
   isTelegram: false,
-  touch: { left: false, right: false, jump: false, down: false, use: false },
+  touch: { left: false, right: false, jump: false, down: false, use: false, analogX: 0, analogY: 0 },
   aimNx: 1,
   aimNy: 0,
+  lastSavedAt: "",
 });
 
 interface GameStore extends GameHud {
   setPhase: (phase: Phase) => void;
   patch: (p: Partial<GameHud>) => void;
   setTouch: (k: keyof TouchState, v: boolean) => void;
+  setAnalogTouch: (analogX: number, analogY: number) => void;
   setSelected: (i: number) => void;
   toast: (msg: string) => void;
   resetForNew: (seed: string) => void;
   loadHud: (p: Partial<GameHud>) => void;
+  swapSlots: (fromPool: "hotbar" | "bag", fromIdx: number, toPool: "hotbar" | "bag", toIdx: number) => void;
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -75,6 +81,17 @@ export const useGame = create<GameStore>((set) => ({
   setPhase: (phase) => set({ phase }),
   patch: (p) => set(p),
   setTouch: (k, v) => set((s) => ({ touch: { ...s.touch, [k]: v } })),
+  setAnalogTouch: (analogX, analogY) =>
+    set((s) => ({
+      touch: {
+        ...s.touch,
+        analogX,
+        analogY,
+        left: analogX < -0.3,
+        right: analogX > 0.3,
+        down: analogY > 0.6,
+      },
+    })),
   setSelected: (i) => set({ selected: ((i % 10) + 10) % 10 }),
   toast: (message) => {
     set({ message });
@@ -88,6 +105,42 @@ export const useGame = create<GameStore>((set) => ({
       phase: "playing",
     }),
   loadHud: (p) => set({ ...p, phase: "playing" }),
+  swapSlots: (fromPool, fromIdx, toPool, toIdx) =>
+    set((s) => {
+      const hotbar = s.hotbar.map((x) => ({ ...x }));
+      const bag = s.bag.map((x) => ({ ...x }));
+
+      const getSlot = (pool: "hotbar" | "bag", idx: number) => (pool === "hotbar" ? hotbar[idx] : bag[idx]);
+      const setSlot = (pool: "hotbar" | "bag", idx: number, slot: Slot) => {
+        if (pool === "hotbar") hotbar[idx] = slot;
+        else bag[idx] = slot;
+      };
+
+      const fromSlot = getSlot(fromPool, fromIdx);
+      const toSlot = getSlot(toPool, toIdx);
+
+      if (!fromSlot || !toSlot) return {};
+
+      // If both slots contain the same item and toSlot has room, stack them
+      if (fromSlot.id && toSlot.id && fromSlot.id === toSlot.id) {
+        const space = 99 - toSlot.count;
+        const move = Math.min(space, fromSlot.count);
+        toSlot.count += move;
+        fromSlot.count -= move;
+        if (fromSlot.count <= 0) {
+          fromSlot.id = null;
+          fromSlot.count = 0;
+        }
+        setSlot(fromPool, fromIdx, fromSlot);
+        setSlot(toPool, toIdx, toSlot);
+      } else {
+        // Otherwise swap
+        setSlot(fromPool, fromIdx, { ...toSlot });
+        setSlot(toPool, toIdx, { ...fromSlot });
+      }
+
+      return { hotbar, bag };
+    }),
 }));
 
 export function allSlots(): Slot[] {

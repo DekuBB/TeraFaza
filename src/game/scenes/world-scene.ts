@@ -1,11 +1,13 @@
-import Phaser from "phaser";
-import { sfx } from "../audio";
+import * as Phaser from "phaser";
+import { sfx, bgm } from "../audio";
 import type { GameBoot } from "../create-game";
 import { Input } from "../input";
 import { ITEMS, TILE_DROP, type ItemId } from "../items";
 import { addItem, consumeSelected, countItem, selectedItem, useGame } from "../store";
-import { buildSave, writeSave, type SaveData } from "../save";
+import { buildSave, saveToDatabase, writeSave, type SaveData } from "../save";
 import { haptic } from "../telegram";
+import { useSettings } from "../settings";
+import { useStats } from "../stats";
 import {
   TILE_HARDNESS,
   TILE_SIZE as T,
@@ -47,9 +49,13 @@ interface Drop {
   life: number;
 }
 
-const PW = 12;
+const PW = 14;
 const PH = 28;
 const DAY_LEN = 180;
+const PLAYER_DISP_W = 24;
+const PLAYER_DISP_H = 34;
+const PLAYER_BASE_SCALE_X = PLAYER_DISP_W / 128;
+const PLAYER_BASE_SCALE_Y = PLAYER_DISP_H / 128;
 
 export class WorldScene extends Phaser.Scene {
   private world!: WorldData;
@@ -78,6 +84,8 @@ export class WorldScene extends Phaser.Scene {
   private timeOfDay = 0.18;
   private hitstop = 0;
   private saveAcc = 0;
+  private dbSaveAcc = 0;
+  private playtimeAcc = 0;
   private nightWas = false;
   private boss: Actor | null = null;
   private bossDefeated = false;
@@ -93,6 +101,7 @@ export class WorldScene extends Phaser.Scene {
   private origBg!: Uint8Array;
   private detachInput: (() => void) | null = null;
   private mushSet = new Set<string>();
+  private userCustomZoom: number | null = null;
 
   constructor() {
     super({ key: "world" });
@@ -110,6 +119,8 @@ export class WorldScene extends Phaser.Scene {
     this.iFrames = 0;
     this.spawnT = 0;
     this.saveAcc = 0;
+    this.dbSaveAcc = 0;
+    this.playtimeAcc = 0;
   }
 
   preload() {
@@ -139,6 +150,9 @@ export class WorldScene extends Phaser.Scene {
       applyDiff(this.bg, boot.save.bg);
       this.bossDefeated = boot.save.bossDefeated;
       this.timeOfDay = boot.save.time;
+      if (boot.save.stats) {
+        useStats.getState().loadStatsData(boot.save.stats);
+      }
     }
 
     this.anims.create({ key: "p-idle", frames: this.anims.generateFrameNumbers("player-idle", { start: 0, end: 3 }), frameRate: 6, repeat: -1 });
@@ -175,11 +189,11 @@ export class WorldScene extends Phaser.Scene {
     this.px = (boot.save?.px ?? this.world.spawnX * T + T / 2);
     this.py = (boot.save?.py ?? this.world.spawnY * T);
     this.player = this.add.sprite(this.px, this.py, "player-idle", 0);
-    this.player.setDisplaySize(36, 48).setOrigin(0.5, 1).setDepth(10);
+    this.player.setScale(PLAYER_BASE_SCALE_X, PLAYER_BASE_SCALE_Y).setOrigin(0.5, 1).setDepth(10);
     this.player.play("p-idle");
 
     this.highlight = this.add.rectangle(0, 0, T, T).setStrokeStyle(1, 0xe8e4d8, 0.7).setFillStyle(0xe8e4d8, 0.08).setDepth(8);
-    this.slash = this.add.arc(0, 0, 22, -40, 40, false, 0xe8e4d8, 0.0).setStrokeStyle(3, 0xc4d4b0, 0.9).setDepth(12).setVisible(false);
+    this.slash = this.add.arc(0, 0, 18, -40, 40, false, 0xe8e4d8, 0.0).setStrokeStyle(2.5, 0xc4d4b0, 0.9).setDepth(12).setVisible(false);
     this.nightVeil = this.add.rectangle(0, 0, 2000, 1200, 0x070b14, 0).setScrollFactor(0).setOrigin(0, 0).setDepth(40);
     this.torchGroup = this.add.group();
 
@@ -197,6 +211,7 @@ export class WorldScene extends Phaser.Scene {
 
     this.events.once("shutdown", () => {
       this.persist();
+      bgm.setTheme("off");
       this.detachInput?.();
       if (import.meta.env.DEV || window.location.search.includes("qa=1")) {
         delete window.__controlsTest;
@@ -229,7 +244,62 @@ export class WorldScene extends Phaser.Scene {
       this.controls.pointerX = p.worldX;
       this.controls.pointerY = p.worldY;
     });
-    return off;
+
+    let touchStartDist = 0;
+    let touchStartZoom = 1;
+    let isPinching = false;
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        isPinching = true;
+        this.controls.pointerDown = false;
+        const dx = e.touches[0].clientX - e.touches[1].clientX;
+        const dy = e.touches[0].clientY - e.touches[1].clientY;
+        touchStartDist = Math.hypot(dx, dy);
+        touchStartZoom = this.cameras.main.zoom;
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length === 2 && isPinching && touchStartDist > 8) {
+        if (e.cancelable) e.preventDefault();
+        const dx = e.touches[0].clientX - e.touches[1].clientX;
+        const dy = e.touches[0].clientY - e.touches[1].clientY;
+        const dist = Math.hypot(dx, dy);
+        const ratio = dist / touchStartDist;
+        const newZoom = Phaser.Math.Clamp(touchStartZoom * ratio, 0.9, 3.2);
+        this.userCustomZoom = newZoom;
+        this.cameras.main.setZoom(Math.round(newZoom * 100) / 100);
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) {
+        isPinching = false;
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      const delta = -e.deltaY * 0.0015;
+      const cur = this.userCustomZoom ?? this.cameras.main.zoom;
+      const newZoom = Phaser.Math.Clamp(cur + delta, 0.9, 3.2);
+      this.userCustomZoom = newZoom;
+      this.cameras.main.setZoom(Math.round(newZoom * 100) / 100);
+    };
+
+    const canvas = this.game.canvas;
+    canvas?.addEventListener("touchstart", onTouchStart, { passive: false });
+    canvas?.addEventListener("touchmove", onTouchMove, { passive: false });
+    canvas?.addEventListener("touchend", onTouchEnd);
+    canvas?.addEventListener("wheel", onWheel, { passive: true });
+
+    return () => {
+      off();
+      canvas?.removeEventListener("touchstart", onTouchStart);
+      canvas?.removeEventListener("touchmove", onTouchMove);
+      canvas?.removeEventListener("touchend", onTouchEnd);
+      canvas?.removeEventListener("wheel", onWheel);
+    };
   }
 
   private toGrid(buf: Uint8Array): number[][] {
@@ -256,9 +326,20 @@ export class WorldScene extends Phaser.Scene {
   }
 
   private rescale() {
-    const h = this.cameras.main.height || 400;
-    const zoom = Phaser.Math.Clamp(h / 340, 1.15, 2.2);
-    this.cameras.main.setZoom(zoom);
+    const w = this.cameras.main.width || 800;
+    const h = this.cameras.main.height || 450;
+    const targetWZoom = w / (26 * T);
+    const targetHZoom = h / (16 * T);
+    const baseAutoZoom = Phaser.Math.Clamp(Math.min(targetWZoom, targetHZoom), 1.2, 2.8);
+    const zoom = this.userCustomZoom !== null ? Phaser.Math.Clamp(this.userCustomZoom, 0.9, 3.2) : baseAutoZoom;
+    this.cameras.main.setZoom(Math.round(zoom * 100) / 100);
+  }
+
+  private applyScreenShake(duration: number, intensity: number) {
+    const { screenShake, performanceMode } = useSettings.getState();
+    if (!screenShake) return;
+    const effectiveIntensity = performanceMode === "low" ? intensity * 0.5 : intensity;
+    this.cameras.main.shake(duration, effectiveIntensity);
   }
 
   update(_t: number, delta: number) {
@@ -280,10 +361,28 @@ export class WorldScene extends Phaser.Scene {
     this.player.setFlipX(this.facing < 0);
     this.animPlayer();
     this.mountains.tilePositionX = this.cameras.main.scrollX * 0.18;
+
+    // Playtime tracker
+    this.playtimeAcc += dt;
+    if (this.playtimeAcc >= 1) {
+      const wholeSeconds = Math.floor(this.playtimeAcc);
+      this.playtimeAcc -= wholeSeconds;
+      useStats.getState().tickPlaytime(wholeSeconds);
+    }
+
+    // Auto-save local
     this.saveAcc += dt;
     if (this.saveAcc > 12) {
       this.saveAcc = 0;
       this.persist();
+    }
+
+    // Auto-save database
+    this.dbSaveAcc += dt;
+    const autoSaveLimit = useSettings.getState().autoSaveInterval || 60;
+    if (this.dbSaveAcc >= autoSaveLimit) {
+      this.dbSaveAcc = 0;
+      void this.persistDatabase();
     }
   }
 
@@ -351,6 +450,11 @@ export class WorldScene extends Phaser.Scene {
       else this.vx = Math.min(0, this.vx + fr * dt);
     }
 
+    // Record distance
+    if (Math.abs(this.vx) > 5) {
+      useStats.getState().recordDistance((Math.abs(this.vx) * dt) / T);
+    }
+
     if (this.grounded) this.coyote = 0.1;
     else this.coyote = Math.max(0, this.coyote - dt);
     if (jumpHeld && !this.jumpHeld) this.jumpBuf = 0.12;
@@ -361,9 +465,10 @@ export class WorldScene extends Phaser.Scene {
       this.grounded = false;
       this.coyote = 0;
       this.jumpBuf = 0;
-      this.player.setScale(0.92, 1.12);
-      this.tweens.add({ targets: this.player, scaleX: 1, scaleY: 1, duration: 120 });
+      this.player.setScale(PLAYER_BASE_SCALE_X * 0.9, PLAYER_BASE_SCALE_Y * 1.15);
+      this.tweens.add({ targets: this.player, scaleX: PLAYER_BASE_SCALE_X, scaleY: PLAYER_BASE_SCALE_Y, duration: 120 });
       sfx.jump();
+      useStats.getState().recordJump();
     }
     if (!jumpHeld && this.jumpHeld && this.vy < 0) this.vy *= 0.48;
     this.jumpHeld = jumpHeld;
@@ -384,8 +489,8 @@ export class WorldScene extends Phaser.Scene {
     this.resolveY(prevBot);
     if (this.grounded && !wasGround && this.vy >= 0) {
       sfx.land();
-      this.player.setScale(1.08, 0.88);
-      this.tweens.add({ targets: this.player, scaleX: 1, scaleY: 1, duration: 140 });
+      this.player.setScale(PLAYER_BASE_SCALE_X * 1.12, PLAYER_BASE_SCALE_Y * 0.88);
+      this.tweens.add({ targets: this.player, scaleX: PLAYER_BASE_SCALE_X, scaleY: PLAYER_BASE_SCALE_Y, duration: 140 });
     }
 
     this.px = Phaser.Math.Clamp(this.px, PW / 2 + 2, WORLD_W * T - PW / 2 - 2);
@@ -401,6 +506,17 @@ export class WorldScene extends Phaser.Scene {
     else if (depth > 18) depthLabel = "Jaskinia";
     else if (depth > 2) depthLabel = "Pod ziemią";
     useGame.getState().patch({ depthLabel });
+
+    // Dynamic BGM theme selection
+    if (this.boss) {
+      bgm.setTheme("boss");
+    } else if (depth > 18) {
+      bgm.setTheme("cave");
+    } else if (useGame.getState().isNight) {
+      bgm.setTheme("night");
+    } else {
+      bgm.setTheme("day");
+    }
   }
 
   private resolveX() {
@@ -460,7 +576,6 @@ export class WorldScene extends Phaser.Scene {
   }
 
   private aimTile(): { x: number; y: number } | null {
-    const cam = this.cameras.main;
     let wx = this.controls.pointerX;
     let wy = this.controls.pointerY;
     const t = useGame.getState().touch;
@@ -504,8 +619,10 @@ export class WorldScene extends Phaser.Scene {
         consumeSelected(1);
         const hp = Math.min(useGame.getState().maxHp, useGame.getState().hp + 40);
         useGame.getState().patch({ hp });
-        useGame.getState().toast("Wypito miksturę");
-        sfx.pickup();
+        useGame.getState().toast("Wypito miksturę (+40 HP)");
+        sfx.potion();
+        haptic("potion");
+        useStats.getState().recordPotion();
       } else if (def.id === "boss_eye") {
         consumeSelected(1);
         this.summonBoss();
@@ -556,9 +673,10 @@ export class WorldScene extends Phaser.Scene {
     if (drop) this.spawnDrop(tx * T + T / 2, ty * T + T / 2, drop, 1);
     if (id === Tile.LEAVES && Math.random() < 0.18) this.spawnDrop(tx * T + T / 2, ty * T + T / 2, "mushroom", 1);
     this.burst(tx * T + T / 2, ty * T + T / 2);
-    this.cameras.main.shake(60, 0.002);
+    this.applyScreenShake(60, 0.002);
     sfx.break();
     haptic("light");
+    useStats.getState().recordMine(1);
   }
 
   private tryPlace(tx: number, ty: number, def: (typeof ITEMS)[ItemId]) {
@@ -643,16 +761,17 @@ export class WorldScene extends Phaser.Scene {
     this.time.delayedCall(60, () => e.sprite.clearTint());
     this.burst(e.x, e.y - 8);
     this.hitstop = 0.04;
-    this.cameras.main.shake(80, 0.004);
+    this.applyScreenShake(80, 0.004);
     if (e.hp <= 0) this.killEnemy(e);
     if (e.kind === "boss") useGame.getState().patch({ bossHp: Math.max(0, e.hp) });
   }
 
   private killEnemy(e: Actor) {
+    const isBoss = e.kind === "boss";
     const dropId: ItemId = e.kind === "slime" ? "gel" : e.kind === "zombie" ? "lens" : "bar_gold";
-    this.spawnDrop(e.x, e.y, dropId, e.kind === "boss" ? 8 : 1);
+    this.spawnDrop(e.x, e.y, dropId, isBoss ? 8 : 1);
     if (e.kind === "slime" && Math.random() < 0.2) this.spawnDrop(e.x, e.y - 6, "mushroom", 1);
-    if (e.kind === "boss") {
+    if (isBoss) {
       this.spawnDrop(e.x, e.y, "potion", 3);
       this.bossDefeated = true;
       this.boss = null;
@@ -663,9 +782,11 @@ export class WorldScene extends Phaser.Scene {
     e.sprite.destroy();
     this.enemies = this.enemies.filter((x) => x !== e);
     sfx.break();
+    useStats.getState().recordKill(isBoss);
   }
 
   private burst(x: number, y: number) {
+    if (useSettings.getState().performanceMode === "low" && Math.random() < 0.3) return;
     const s = this.add.sprite(x, y, "impact", 0).setDepth(14).setDisplaySize(28, 28);
     s.play("impact");
     s.on("animationcomplete", () => s.destroy());
@@ -705,6 +826,7 @@ export class WorldScene extends Phaser.Scene {
       if (Math.hypot(d.x - this.px, d.y - (this.py - 10)) < 28) {
         addItem(d.id, d.count);
         sfx.pickup();
+        useStats.getState().recordPickup(d.count);
         d.life = 0;
       }
     }
@@ -771,7 +893,7 @@ export class WorldScene extends Phaser.Scene {
       e.vx = Math.cos(ang) * 220;
       e.vy = Math.sin(ang) * 220;
       e.cd = 1.6;
-      this.cameras.main.shake(120, 0.005);
+      this.applyScreenShake(120, 0.005);
     } else {
       e.vx += (tx - e.x) * 0.4 * dt;
       e.vy += (ty - 80 - e.y) * 0.5 * dt;
@@ -838,7 +960,7 @@ export class WorldScene extends Phaser.Scene {
     this.iFrames = 0.85;
     this.vx = -this.facing * 140;
     this.vy = -160;
-    this.cameras.main.shake(140, 0.008);
+    this.applyScreenShake(140, 0.008);
     this.hitstop = 0.05;
     sfx.hurt();
     haptic("heavy");
@@ -852,6 +974,7 @@ export class WorldScene extends Phaser.Scene {
     this.vy = 0;
     useGame.getState().patch({ hp: useGame.getState().maxHp });
     useGame.getState().toast("Odrodzenie przy obozie");
+    useStats.getState().recordDeath();
     this.iFrames = 1.5;
   }
 
@@ -875,15 +998,15 @@ export class WorldScene extends Phaser.Scene {
   private spawnEnemy(kind: "slime" | "zombie", x: number, y: number) {
     const key = kind === "slime" ? "slime" : "zombie";
     const sprite = this.add.sprite(x, y, key, 0).setOrigin(0.5, 1).setDepth(9);
-    sprite.setDisplaySize(kind === "slime" ? 28 : 32, kind === "slime" ? 24 : 40);
+    sprite.setDisplaySize(kind === "slime" ? 22 : 24, kind === "slime" ? 18 : 34);
     sprite.play(kind);
     this.enemies.push({
       x,
       y,
       vx: 0,
       vy: 0,
-      w: kind === "slime" ? 18 : 14,
-      h: kind === "slime" ? 16 : 28,
+      w: kind === "slime" ? 16 : 14,
+      h: kind === "slime" ? 14 : 28,
       hp: kind === "slime" ? 18 : 32,
       maxHp: kind === "slime" ? 18 : 32,
       facing: 1,
@@ -902,7 +1025,7 @@ export class WorldScene extends Phaser.Scene {
     }
     const x = this.px;
     const y = this.py - 140;
-    const sprite = this.add.sprite(x, y, "boss", 0).setDisplaySize(72, 72).setDepth(11);
+    const sprite = this.add.sprite(x, y, "boss", 0).setDisplaySize(64, 64).setDepth(11);
     sprite.play("boss");
     this.boss = {
       x,
@@ -924,7 +1047,7 @@ export class WorldScene extends Phaser.Scene {
     useGame.getState().toast("Oko Fazy się przebudza");
     sfx.boss();
     haptic("heavy");
-    this.cameras.main.shake(400, 0.01);
+    this.applyScreenShake(400, 0.01);
   }
 
   private stepDay(dt: number) {
@@ -969,8 +1092,36 @@ export class WorldScene extends Phaser.Scene {
       hasWorkbench: s.hasWorkbench || countItem("workbench") > 0,
       hasFurnace: s.hasFurnace || countItem("furnace") > 0,
       bossDefeated: this.bossDefeated,
+      stats: useStats.getState(),
     });
     writeSave(data);
+  }
+
+  private async persistDatabase() {
+    const s = useGame.getState();
+    if (s.phase === "title") return;
+    const data: SaveData = buildSave(this.world, this.fg, this.bg, {
+      seed: s.seed,
+      px: this.px,
+      py: this.py,
+      hp: s.hp,
+      maxHp: s.maxHp,
+      selected: s.selected,
+      hotbar: s.hotbar,
+      bag: s.bag,
+      time: this.timeOfDay,
+      hasWorkbench: s.hasWorkbench || countItem("workbench") > 0,
+      hasFurnace: s.hasFurnace || countItem("furnace") > 0,
+      bossDefeated: this.bossDefeated,
+      stats: useStats.getState(),
+    });
+    writeSave(data);
+    const result = await saveToDatabase(data);
+    if (result.success) {
+      const nowStr = result.savedAt || new Date().toLocaleTimeString("pl-PL", { hour: "2-digit", minute: "2-digit" });
+      useGame.getState().patch({ lastSavedAt: nowStr });
+      useGame.getState().toast("Auto-zapis w chmurze (" + nowStr + ")");
+    }
   }
 
   private syncHud() {

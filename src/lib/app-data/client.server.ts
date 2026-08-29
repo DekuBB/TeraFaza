@@ -211,7 +211,9 @@ function tokenIdentityKey(token: string): string {
             .digest("base64url");
         }
       }
-    } catch {}
+    } catch {
+      // Ignore token parse errors and fall through to hash
+    }
   }
   return createHash("sha256").update(token).digest("base64url");
 }

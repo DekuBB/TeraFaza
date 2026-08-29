@@ -1,3 +1,5 @@
+import { useSettings } from "./settings";
+
 export interface TelegramWebApp {
   ready: () => void;
   expand: () => void;
@@ -51,9 +53,59 @@ export function initTelegram(): TelegramWebApp | null {
   return tg;
 }
 
-export function haptic(kind: "light" | "medium" | "heavy" = "light") {
+export function haptic(kind: "light" | "medium" | "heavy" | "craft" | "break" | "hit" = "light") {
+  const vibSetting = useSettings.getState().vibration;
+  if (vibSetting === "off") return;
+
+  // Telegram Haptic Feedback
   try {
-    getTelegram()?.HapticFeedback?.impactOccurred(kind);
+    const tgHaptic = getTelegram()?.HapticFeedback;
+    if (tgHaptic) {
+      if (kind === "craft") {
+        tgHaptic.notificationOccurred("success");
+      } else if (kind === "break" || kind === "hit") {
+        tgHaptic.impactOccurred("heavy");
+      } else {
+        tgHaptic.impactOccurred(kind === "heavy" ? "heavy" : kind === "medium" ? "medium" : "light");
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+
+  // Web Navigator Vibration API
+  try {
+    if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+      let multiplier = 1;
+      if (vibSetting === "light") multiplier = 0.6;
+      if (vibSetting === "heavy") multiplier = 1.4;
+
+      switch (kind) {
+        case "light":
+          navigator.vibrate(Math.round(15 * multiplier));
+          break;
+        case "medium":
+          navigator.vibrate(Math.round(30 * multiplier));
+          break;
+        case "heavy":
+          navigator.vibrate(Math.round(55 * multiplier));
+          break;
+        case "craft":
+          // Pulsing double vibration pattern for crafting completed
+          navigator.vibrate([
+            Math.round(25 * multiplier),
+            Math.round(30 * multiplier),
+            Math.round(45 * multiplier),
+          ]);
+          break;
+        case "break":
+          navigator.vibrate([Math.round(40 * multiplier), Math.round(20 * multiplier), Math.round(20 * multiplier)]);
+          break;
+        case "hit":
+          navigator.vibrate(Math.round(50 * multiplier));
+          break;
+      }
+    }
   } catch {
     /* ignore */
   }
